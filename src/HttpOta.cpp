@@ -1,13 +1,62 @@
 #include "HttpOta.h"
 
+#if defined(ARDUINO_ARCH_ESP8266)
+#include <ESP8266HTTPClient.h>
+#include <ESP8266WiFi.h>
+#include <Updater.h>
+#include <bearssl/bearssl.h>
+#else
 #include <HTTPClient.h>
 #include <Update.h>
-#include <WiFi.h>
 #include <mbedtls/sha256.h>
+#include <WiFi.h>
+#endif
 
 namespace {
 constexpr size_t kReadBufferSize = 4096;
 constexpr size_t kSha256HexLength = 64;
+
+#if defined(ARDUINO_ARCH_ESP8266)
+using Sha256Context = br_sha256_context;
+
+void sha256Init(Sha256Context& context) {
+  br_sha256_init(&context);
+}
+
+void sha256Update(Sha256Context& context, const uint8_t* data,
+                  size_t length) {
+  br_sha256_update(&context, data, length);
+}
+
+void sha256Finish(Sha256Context& context, uint8_t hash[32]) {
+  br_sha256_out(&context, hash);
+}
+#else
+using Sha256Context = mbedtls_sha256_context;
+
+void sha256Init(Sha256Context& context) {
+  mbedtls_sha256_init(&context);
+  mbedtls_sha256_starts(&context, 0);
+}
+
+void sha256Update(Sha256Context& context, const uint8_t* data,
+                  size_t length) {
+  mbedtls_sha256_update(&context, data, length);
+}
+
+void sha256Finish(Sha256Context& context, uint8_t hash[32]) {
+  mbedtls_sha256_finish(&context, hash);
+  mbedtls_sha256_free(&context);
+}
+#endif
+
+void abortUpdate() {
+#if defined(ARDUINO_ARCH_ESP8266)
+  Update.end(false);
+#else
+  Update.abort();
+#endif
+}
 
 String sha256ToHex(const uint8_t hash[32]) {
   static const char kHex[] = "0123456789abcdef";
@@ -189,8 +238,16 @@ HttpOtaResult HttpOta::checkNow() {
 HttpOtaResult HttpOta::fetchLatestVersion(String& version,
                                           String& sha256) {
   HTTPClient http;
-  const char* responseHeaders[] = {"X-SHA256"};
+#if defined(ARDUINO_ARCH_ESP8266)
+  WiFiClient wifiClient;
+  http.begin(wifiClient, _config.checkUrl);
+#else
   http.begin(_config.checkUrl);
+#endif
+  const char* responseHeaders[] = {"X-SHA256"};
+  if (!_config.clientId.isEmpty()) {
+    http.addHeader("X-Client-ID", _config.clientId);
+  }
   http.collectHeaders(responseHeaders, 1);
   http.setTimeout(_config.requestTimeoutMs);
 
@@ -236,8 +293,13 @@ HttpOtaResult HttpOta::fetchLatestVersion(String& version,
 
 HttpOtaResult HttpOta::downloadAndApply(const String& sha256) {
   HTTPClient http;
-  const char* responseHeaders[] = {"X-SHA256"};
+#if defined(ARDUINO_ARCH_ESP8266)
+  WiFiClient wifiClient;
+  http.begin(wifiClient, _config.firmwareUrl);
+#else
   http.begin(_config.firmwareUrl);
+#endif
+  const char* responseHeaders[] = {"X-SHA256"};
   if (!_config.clientId.isEmpty()) {
     http.addHeader("X-Client-ID", _config.clientId);
   }
@@ -278,9 +340,8 @@ HttpOtaResult HttpOta::downloadAndApply(const String& sha256) {
     return _lastResult;
   }
 
-  mbedtls_sha256_context hashContext;
-  mbedtls_sha256_init(&hashContext);
-  mbedtls_sha256_starts(&hashContext, 0);
+  Sha256Context hashContext;
+  sha256Init(hashContext);
 
   uint8_t buffer[kReadBufferSize];
   size_t received = 0;
@@ -300,23 +361,22 @@ HttpOtaResult HttpOta::downloadAndApply(const String& sha256) {
       readFailed = true;
       break;
     }
-    mbedtls_sha256_update(&hashContext, buffer, count);
+    sha256Update(hashContext, buffer, count);
     received += count;
   }
 
   uint8_t actualHash[32];
-  mbedtls_sha256_finish(&hashContext, actualHash);
-  mbedtls_sha256_free(&hashContext);
+  sha256Finish(hashContext, actualHash);
 
   if (readFailed || received != static_cast<size_t>(contentLength)) {
-    Update.abort();
+    abortUpdate();
     http.end();
     setError(HttpOtaResult::DownloadFailed,
              "Firmware download was incomplete");
     return _lastResult;
   }
   if (!compareSha256(expectedSha256, actualHash)) {
-    Update.abort();
+    abortUpdate();
     http.end();
     setError(HttpOtaResult::HashMismatch,
              "Firmware SHA-256 mismatch: expected " + expectedSha256 +
@@ -324,10 +384,10 @@ HttpOtaResult HttpOta::downloadAndApply(const String& sha256) {
     return _lastResult;
   }
   if (!Update.end(true)) {
-    Update.abort();
+    abortUpdate();
     http.end();
     setError(HttpOtaResult::InvalidFirmware,
-             "ESP32 rejected the firmware image");
+             "The platform rejected the firmware image");
     return _lastResult;
   }
 
@@ -344,11 +404,20 @@ bool HttpOta::reportUpdate(const String& version) {
 
   String clientId = _config.clientId;
   if (clientId.isEmpty()) {
+#if defined(ARDUINO_ARCH_ESP8266)
+    clientId = String(ESP.getChipId(), HEX);
+#else
     clientId = String(static_cast<uint32_t>(ESP.getEfuseMac()), HEX);
+#endif
   }
 
   HTTPClient http;
+#if defined(ARDUINO_ARCH_ESP8266)
+  WiFiClient wifiClient;
+  http.begin(wifiClient, _config.reportUrl);
+#else
   http.begin(_config.reportUrl);
+#endif
   http.setTimeout(_config.requestTimeoutMs);
   http.addHeader("Content-Type", "application/json");
 

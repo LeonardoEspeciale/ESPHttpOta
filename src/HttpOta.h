@@ -16,7 +16,7 @@ struct HttpOtaConfig {
   String firmwareUrl;
   /** @brief Optional URL that receives successful update reports. */
   String reportUrl;
-  /** @brief Optional identifier included in update reports. */
+  /** @brief Optional identifier included in OTA requests. */
   String clientId;
   /** @brief Version currently installed on the device. */
   String currentVersion;
@@ -58,14 +58,14 @@ enum class HttpOtaResult {
   DownloadFailed,
   /** @brief The downloaded firmware SHA-256 did not match. */
   HashMismatch,
-  /** @brief The ESP32 rejected the firmware image. */
+  /** @brief The platform rejected the firmware image. */
   InvalidFirmware,
   /** @brief Required configuration or WiFi connectivity is missing. */
   NotConfigured
 };
 
 /**
- * @brief Performs periodic HTTP-based firmware updates on an ESP32.
+ * @brief Performs periodic HTTP-based firmware updates on ESP32 or ESP8266.
  *
  * The class checks a text endpoint for a newer version, downloads the
  * firmware, verifies its SHA-256, applies it to the inactive OTA partition,
@@ -131,9 +131,9 @@ class HttpOta {
   void setReportUrl(const String& url);
 
   /**
-   * @brief Sets the optional client identifier sent in update reports.
+   * @brief Sets the optional client identifier sent in OTA requests.
    *
-   * @param id Client identifier. When empty, the ESP32 MAC address is used.
+   * @param id Client identifier. When empty, the platform chip ID is used.
    */
   void setClientId(const String& id);
 
@@ -188,7 +188,7 @@ class HttpOta {
    *         - HttpOtaResult::CheckFailed when checking fails.
    *         - HttpOtaResult::DownloadFailed when downloading fails.
    *         - HttpOtaResult::HashMismatch when SHA-256 verification fails.
-   *         - HttpOtaResult::InvalidFirmware when ESP32 rejects the image.
+   * - HttpOtaResult::InvalidFirmware when the platform rejects the image.
    *         - HttpOtaResult::NotConfigured when configuration is incomplete.
    *
    * @note Use getLastError() for a human-readable failure description.
