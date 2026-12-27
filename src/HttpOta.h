@@ -259,6 +259,29 @@ class HttpOta {
    */
   bool reportUpdate(const String& version, HttpOtaResult result);
 
+#if defined(ARDUINO_ARCH_ESP8266)
+  /**
+   * @brief Stores a successful update report in RTC memory for the next boot.
+   */
+  bool storePendingUpdate(const String& version);
+
+  /**
+   * @brief Sends a pending successful update report after reboot.
+   */
+  bool reportPendingUpdate();
+#endif
+
+  /**
+   * @brief Reports an OTA result using an explicit client identifier.
+   */
+  bool reportUpdate(const String& version, HttpOtaResult result,
+                    const String& clientId);
+
+  /**
+   * @brief Gets the client identifier used in OTA reports.
+   */
+  String reportClientId() const;
+
   /**
    * @brief Records an OTA result and its human-readable error.
    *

@@ -1,5 +1,7 @@
 #include "HttpOta.h"
 
+#include <cstring>
+
 #if defined(ARDUINO_ARCH_ESP8266)
 #include <ESP8266HTTPClient.h>
 #include <ESP8266WiFi.h>
@@ -13,8 +15,29 @@
 #endif
 
 namespace {
+#if defined(ARDUINO_ARCH_ESP8266)
+// Keep the OTA function below ESP8266's small task stack limit.
+constexpr size_t kReadBufferSize = 1024;
+#else
 constexpr size_t kReadBufferSize = 4096;
+#endif
 constexpr size_t kSha256HexLength = 64;
+
+#if defined(ARDUINO_ARCH_ESP8266)
+constexpr uint32_t kRtcPendingUpdateOffset = 32;
+constexpr uint32_t kRtcPendingUpdateMagic = 0x41544F48;
+
+struct RtcPendingUpdate {
+  uint32_t magic;
+  uint32_t versionLength;
+  uint32_t clientIdLength;
+  char version[65];
+  char clientId[65];
+};
+
+static_assert(sizeof(RtcPendingUpdate) % sizeof(uint32_t) == 0,
+              "RTC pending update structure must be 4-byte aligned");
+#endif
 
 #if defined(ARDUINO_ARCH_ESP8266)
 using Sha256Context = br_sha256_context;
@@ -211,14 +234,16 @@ HttpOtaResult HttpOta::checkNow() {
   _lastCheckMs = millis();
   if (!_configured) {
     setError(HttpOtaResult::NotConfigured, "OTA is not configured");
-    reportUpdate(_config.currentVersion, _lastResult);
     return _lastResult;
   }
   if (WiFi.status() != WL_CONNECTED) {
     setError(HttpOtaResult::CheckFailed, "WiFi is not connected");
-    reportUpdate(_config.currentVersion, _lastResult);
     return _lastResult;
   }
+
+#if defined(ARDUINO_ARCH_ESP8266)
+  reportPendingUpdate();
+#endif
 
   String latestVersion;
   String expectedSha256;
@@ -236,11 +261,19 @@ HttpOtaResult HttpOta::checkNow() {
   result = downloadAndApply(expectedSha256);
   if (result == HttpOtaResult::UpdateApplied) {
     _config.currentVersion = latestVersion;
+#if defined(ARDUINO_ARCH_ESP8266)
+    if (!storePendingUpdate(latestVersion)) {
+      _lastError = "Update applied but pending report could not be stored";
+    } else {
+      _lastError = "";
+    }
+#else
     if (!reportUpdate(latestVersion, result)) {
       _lastError = "Update applied but success report failed";
     } else {
       _lastError = "";
     }
+#endif
     if (_config.autoReboot) {
       ESP.restart();
     }
@@ -378,6 +411,9 @@ HttpOtaResult HttpOta::downloadAndApply(const String& sha256) {
     }
     sha256Update(hashContext, buffer, count);
     received += count;
+#if defined(ARDUINO_ARCH_ESP8266)
+    yield();
+#endif
   }
 
   uint8_t actualHash[32];
@@ -414,17 +450,14 @@ HttpOtaResult HttpOta::downloadAndApply(const String& sha256) {
 
 bool HttpOta::reportUpdate(const String& version,
                            HttpOtaResult result) {
+  return reportUpdate(version, result, reportClientId());
+}
+
+bool HttpOta::reportUpdate(const String& version,
+                           HttpOtaResult result,
+                           const String& clientId) {
   if (_config.reportUrl.isEmpty()) {
     return true;
-  }
-
-  String clientId = _config.clientId;
-  if (clientId.isEmpty()) {
-#if defined(ARDUINO_ARCH_ESP8266)
-    clientId = String(ESP.getChipId(), HEX);
-#else
-    clientId = String(static_cast<uint32_t>(ESP.getEfuseMac()), HEX);
-#endif
   }
 
   HTTPClient http;
@@ -456,6 +489,76 @@ bool HttpOta::reportUpdate(const String& version,
   http.end();
   return status == HTTP_CODE_OK || status == HTTP_CODE_CREATED;
 }
+
+String HttpOta::reportClientId() const {
+  if (!_config.clientId.isEmpty()) {
+    return _config.clientId;
+  }
+#if defined(ARDUINO_ARCH_ESP8266)
+  return String(ESP.getChipId(), HEX);
+#else
+  return String(static_cast<uint32_t>(ESP.getEfuseMac()), HEX);
+#endif
+}
+
+#if defined(ARDUINO_ARCH_ESP8266)
+bool HttpOta::storePendingUpdate(const String& version) {
+  if (_config.reportUrl.isEmpty()) {
+    return true;
+  }
+
+  RtcPendingUpdate pending = {};
+  pending.magic = kRtcPendingUpdateMagic;
+  pending.versionLength = version.length();
+  const String clientId = reportClientId();
+  pending.clientIdLength = clientId.length();
+  if (pending.versionLength > sizeof(pending.version) - 1 ||
+      pending.clientIdLength > sizeof(pending.clientId) - 1) {
+    return false;
+  }
+
+  memcpy(pending.version, version.c_str(), pending.versionLength);
+  memcpy(pending.clientId, clientId.c_str(), pending.clientIdLength);
+  return ESP.rtcUserMemoryWrite(
+      kRtcPendingUpdateOffset,
+      reinterpret_cast<uint32_t*>(&pending),
+      sizeof(pending));
+}
+
+bool HttpOta::reportPendingUpdate() {
+  RtcPendingUpdate pending = {};
+  if (!ESP.rtcUserMemoryRead(
+          kRtcPendingUpdateOffset,
+          reinterpret_cast<uint32_t*>(&pending),
+          sizeof(pending)) ||
+      pending.magic != kRtcPendingUpdateMagic) {
+    return false;
+  }
+
+  if (pending.versionLength > sizeof(pending.version) - 1 ||
+      pending.clientIdLength > sizeof(pending.clientId) - 1) {
+    RtcPendingUpdate cleared = {};
+    ESP.rtcUserMemoryWrite(
+        kRtcPendingUpdateOffset,
+        reinterpret_cast<uint32_t*>(&cleared),
+        sizeof(cleared));
+    return false;
+  }
+
+  const String version(pending.version);
+  const String clientId(pending.clientId);
+  if (!reportUpdate(version, HttpOtaResult::UpdateApplied, clientId)) {
+    return false;
+  }
+
+  RtcPendingUpdate cleared = {};
+  ESP.rtcUserMemoryWrite(
+      kRtcPendingUpdateOffset,
+      reinterpret_cast<uint32_t*>(&cleared),
+      sizeof(cleared));
+  return true;
+}
+#endif
 
 void HttpOta::setError(HttpOtaResult result, const String& message) {
   _lastResult = result;
