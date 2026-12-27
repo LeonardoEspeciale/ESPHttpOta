@@ -1,0 +1,404 @@
+#include "HttpOta.h"
+
+#include <HTTPClient.h>
+#include <Update.h>
+#include <WiFi.h>
+#include <mbedtls/sha256.h>
+
+namespace {
+constexpr size_t kReadBufferSize = 4096;
+constexpr size_t kSha256HexLength = 64;
+
+String sha256ToHex(const uint8_t hash[32]) {
+  static const char kHex[] = "0123456789abcdef";
+  String result;
+  result.reserve(kSha256HexLength);
+  for (size_t i = 0; i < 32; ++i) {
+    result += kHex[hash[i] >> 4];
+    result += kHex[hash[i] & 0x0f];
+  }
+  return result;
+}
+
+String jsonEscape(const String& value) {
+  String escaped;
+  escaped.reserve(value.length() + 8);
+  for (size_t i = 0; i < value.length(); ++i) {
+    const char c = value.charAt(i);
+    if (c == '"' || c == '\\') {
+      escaped += '\\';
+      escaped += c;
+    } else if (c == '\b') {
+      escaped += "\\b";
+    } else if (c == '\f') {
+      escaped += "\\f";
+    } else if (c == '\n') {
+      escaped += "\\n";
+    } else if (c == '\r') {
+      escaped += "\\r";
+    } else if (c == '\t') {
+      escaped += "\\t";
+    } else if (static_cast<uint8_t>(c) < 0x20) {
+      static const char kHex[] = "0123456789abcdef";
+      const uint8_t byte = static_cast<uint8_t>(c);
+      escaped += "\\u00";
+      escaped += kHex[byte >> 4];
+      escaped += kHex[byte & 0x0f];
+    } else {
+      escaped += c;
+    }
+  }
+  return escaped;
+}
+}  // namespace
+
+HttpOtaConfig::HttpOtaConfig(const String& host, uint16_t port)
+    : checkIntervalMs(60000),
+      requestTimeoutMs(15000),
+      autoReboot(true) {
+  if (host.isEmpty()) {
+    return;
+  }
+
+  String baseUrl = "http://" + host;
+  if (port != 80) {
+    baseUrl += ":" + String(port);
+  }
+  checkUrl = baseUrl + "/update/version";
+  firmwareUrl = baseUrl + "/update/firmware.bin";
+  reportUrl = baseUrl + "/update/report";
+}
+
+HttpOta::HttpOta()
+    : _config(""),
+      _lastCheckMs(0),
+      _configured(false),
+      _lastResult(HttpOtaResult::NotConfigured) {}
+
+bool HttpOta::begin(const HttpOtaConfig& config) {
+  _config = config;
+  _configured = !_config.checkUrl.isEmpty() &&
+                !_config.firmwareUrl.isEmpty() &&
+                !_config.currentVersion.isEmpty();
+  _lastCheckMs = millis() - _config.checkIntervalMs;
+  _lastError = "";
+  _lastResult = _configured ? HttpOtaResult::NoUpdate
+                             : HttpOtaResult::NotConfigured;
+  return _configured;
+}
+
+bool HttpOta::begin(const String& checkUrl, const String& firmwareUrl,
+                    const String& currentVersion,
+                    uint32_t checkIntervalMs) {
+  HttpOtaConfig config("localhost");
+  config.checkUrl = checkUrl;
+  config.firmwareUrl = firmwareUrl;
+  config.currentVersion = currentVersion;
+  config.checkIntervalMs = checkIntervalMs;
+  return begin(config);
+}
+
+void HttpOta::setCheckUrl(const String& url) {
+  _config.checkUrl = url;
+  _configured = !_config.checkUrl.isEmpty() &&
+                !_config.firmwareUrl.isEmpty() &&
+                !_config.currentVersion.isEmpty();
+}
+
+void HttpOta::setFirmwareUrl(const String& url) {
+  _config.firmwareUrl = url;
+  _configured = !_config.checkUrl.isEmpty() &&
+                !_config.firmwareUrl.isEmpty() &&
+                !_config.currentVersion.isEmpty();
+}
+
+void HttpOta::setReportUrl(const String& url) {
+  _config.reportUrl = url;
+}
+
+void HttpOta::setClientId(const String& id) {
+  _config.clientId = id;
+}
+
+void HttpOta::setCurrentVersion(const String& version) {
+  _config.currentVersion = version;
+  _configured = !_config.checkUrl.isEmpty() &&
+                !_config.firmwareUrl.isEmpty() &&
+                !_config.currentVersion.isEmpty();
+}
+
+void HttpOta::setCheckInterval(uint32_t intervalMs) {
+  _config.checkIntervalMs = intervalMs;
+}
+
+void HttpOta::setRequestTimeout(uint32_t timeoutMs) {
+  _config.requestTimeoutMs = timeoutMs;
+}
+
+void HttpOta::setAutoReboot(bool enabled) {
+  _config.autoReboot = enabled;
+}
+
+void HttpOta::loop() {
+  if (!_configured) {
+    return;
+  }
+  if (static_cast<uint32_t>(millis() - _lastCheckMs) >=
+      _config.checkIntervalMs) {
+    checkNow();
+  }
+}
+
+HttpOtaResult HttpOta::checkNow() {
+  _lastCheckMs = millis();
+  if (!_configured) {
+    setError(HttpOtaResult::NotConfigured, "OTA is not configured");
+    return _lastResult;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    setError(HttpOtaResult::CheckFailed, "WiFi is not connected");
+    return _lastResult;
+  }
+
+  String latestVersion;
+  String expectedSha256;
+  HttpOtaResult result = fetchLatestVersion(latestVersion, expectedSha256);
+  if (result != HttpOtaResult::NoUpdate) {
+    return result;
+  }
+  if (latestVersion == _config.currentVersion) {
+    _lastError = "";
+    return HttpOtaResult::NoUpdate;
+  }
+
+  result = downloadAndApply(expectedSha256);
+  if (result == HttpOtaResult::UpdateApplied) {
+    _config.currentVersion = latestVersion;
+    if (!reportUpdate(latestVersion)) {
+      _lastError = "Update applied but success report failed";
+    } else {
+      _lastError = "";
+    }
+    if (_config.autoReboot) {
+      ESP.restart();
+    }
+  }
+  return result;
+}
+
+HttpOtaResult HttpOta::fetchLatestVersion(String& version,
+                                          String& sha256) {
+  HTTPClient http;
+  const char* responseHeaders[] = {"X-SHA256"};
+  http.begin(_config.checkUrl);
+  http.collectHeaders(responseHeaders, 1);
+  http.setTimeout(_config.requestTimeoutMs);
+
+  const int status = http.GET();
+  if (status != HTTP_CODE_OK) {
+    http.end();
+    setError(HttpOtaResult::CheckFailed,
+             "Update check failed with HTTP " + String(status));
+    return _lastResult;
+  }
+
+  String body = http.getString();
+  sha256 = normalizeSha256(http.header("X-SHA256"));
+  http.end();
+  body.trim();
+
+  const int newline = body.indexOf('\n');
+  if (newline >= 0) {
+    version = body.substring(0, newline);
+    version.trim();
+    if (sha256.isEmpty()) {
+      sha256 = normalizeSha256(body.substring(newline + 1));
+    }
+  } else {
+    version = body;
+  }
+
+  if (version.isEmpty()) {
+    setError(HttpOtaResult::CheckFailed,
+             "Update check returned an empty version");
+    return _lastResult;
+  }
+  if (!sha256.isEmpty() && !isValidSha256(sha256)) {
+    setError(HttpOtaResult::CheckFailed,
+             "Update check returned an invalid SHA-256");
+    return _lastResult;
+  }
+
+  _lastResult = HttpOtaResult::NoUpdate;
+  _lastError = "";
+  return _lastResult;
+}
+
+HttpOtaResult HttpOta::downloadAndApply(const String& sha256) {
+  HTTPClient http;
+  const char* responseHeaders[] = {"X-SHA256"};
+  http.begin(_config.firmwareUrl);
+  if (!_config.clientId.isEmpty()) {
+    http.addHeader("X-Client-ID", _config.clientId);
+  }
+  http.collectHeaders(responseHeaders, 1);
+  http.setTimeout(_config.requestTimeoutMs);
+
+  const int status = http.GET();
+  if (status != HTTP_CODE_OK) {
+    http.end();
+    setError(HttpOtaResult::DownloadFailed,
+             "Firmware download failed with HTTP " + String(status));
+    return _lastResult;
+  }
+
+  const int contentLength = http.getSize();
+  String expectedSha256 = sha256;
+  if (expectedSha256.isEmpty()) {
+    expectedSha256 =
+        normalizeSha256(http.header("X-SHA256"));
+  }
+  if (!isValidSha256(expectedSha256)) {
+    http.end();
+    setError(HttpOtaResult::CheckFailed,
+             "A valid X-SHA256 checksum is required");
+    return _lastResult;
+  }
+  if (contentLength <= 0) {
+    http.end();
+    setError(HttpOtaResult::DownloadFailed,
+             "Firmware response has no content length");
+    return _lastResult;
+  }
+
+  if (!Update.begin(contentLength)) {
+    http.end();
+    setError(HttpOtaResult::InvalidFirmware,
+             "Unable to start OTA partition update");
+    return _lastResult;
+  }
+
+  mbedtls_sha256_context hashContext;
+  mbedtls_sha256_init(&hashContext);
+  mbedtls_sha256_starts(&hashContext, 0);
+
+  uint8_t buffer[kReadBufferSize];
+  size_t received = 0;
+  bool readFailed = false;
+  Stream* stream = http.getStreamPtr();
+  while (received < static_cast<size_t>(contentLength)) {
+    const size_t remaining =
+        static_cast<size_t>(contentLength) - received;
+    const size_t requested =
+        remaining < kReadBufferSize ? remaining : kReadBufferSize;
+    const size_t count = stream->readBytes(buffer, requested);
+    if (count == 0) {
+      readFailed = true;
+      break;
+    }
+    if (Update.write(buffer, count) != count) {
+      readFailed = true;
+      break;
+    }
+    mbedtls_sha256_update(&hashContext, buffer, count);
+    received += count;
+  }
+
+  uint8_t actualHash[32];
+  mbedtls_sha256_finish(&hashContext, actualHash);
+  mbedtls_sha256_free(&hashContext);
+
+  if (readFailed || received != static_cast<size_t>(contentLength)) {
+    Update.abort();
+    http.end();
+    setError(HttpOtaResult::DownloadFailed,
+             "Firmware download was incomplete");
+    return _lastResult;
+  }
+  if (!compareSha256(expectedSha256, actualHash)) {
+    Update.abort();
+    http.end();
+    setError(HttpOtaResult::HashMismatch,
+             "Firmware SHA-256 mismatch: expected " + expectedSha256 +
+                 ", got " + sha256ToHex(actualHash));
+    return _lastResult;
+  }
+  if (!Update.end(true)) {
+    Update.abort();
+    http.end();
+    setError(HttpOtaResult::InvalidFirmware,
+             "ESP32 rejected the firmware image");
+    return _lastResult;
+  }
+
+  http.end();
+  _lastResult = HttpOtaResult::UpdateApplied;
+  _lastError = "";
+  return _lastResult;
+}
+
+bool HttpOta::reportUpdate(const String& version) {
+  if (_config.reportUrl.isEmpty()) {
+    return true;
+  }
+
+  String clientId = _config.clientId;
+  if (clientId.isEmpty()) {
+    clientId = String(static_cast<uint32_t>(ESP.getEfuseMac()), HEX);
+  }
+
+  HTTPClient http;
+  http.begin(_config.reportUrl);
+  http.setTimeout(_config.requestTimeoutMs);
+  http.addHeader("Content-Type", "application/json");
+
+  String body = "{\"version\":\"" + jsonEscape(version) +
+                "\",\"clientId\":\"" + jsonEscape(clientId) + "\"}";
+  const int status = http.POST(body);
+  http.end();
+  return status == HTTP_CODE_OK || status == HTTP_CODE_CREATED;
+}
+
+void HttpOta::setError(HttpOtaResult result, const String& message) {
+  _lastResult = result;
+  _lastError = message;
+}
+
+String HttpOta::normalizeSha256(const String& sha256) {
+  String normalized = sha256;
+  normalized.trim();
+  normalized.toLowerCase();
+  Serial.print("Normalized SHA256: ");
+  Serial.println(normalized);
+  return normalized;
+}
+
+bool HttpOta::isValidSha256(const String& sha256) {
+  if (sha256.length() != kSha256HexLength) {
+    return false;
+  }
+  for (size_t i = 0; i < sha256.length(); ++i) {
+    const char c = sha256.charAt(i);
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HttpOta::compareSha256(const String& expected,
+                            const uint8_t actual[32]) {
+  return expected == sha256ToHex(actual);
+}
+
+HttpOtaResult HttpOta::getLastResult() const {
+  return _lastResult;
+}
+
+const String& HttpOta::getLastError() const {
+  return _lastError;
+}
+
+const String& HttpOta::getCurrentVersion() const {
+  return _config.currentVersion;
+}
