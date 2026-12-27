@@ -101,8 +101,9 @@ String jsonEscape(const String& value) {
 }
 }  // namespace
 
-HttpOtaConfig::HttpOtaConfig(const String& host, uint16_t port)
-    : checkIntervalMs(60000),
+HttpOtaConfig::HttpOtaConfig(const String& clientId, const String& host, uint16_t port)
+    : clientId(clientId),
+      checkIntervalMs(60000),
       requestTimeoutMs(15000),
       autoReboot(true) {
   if (host.isEmpty()) {
@@ -119,7 +120,7 @@ HttpOtaConfig::HttpOtaConfig(const String& host, uint16_t port)
 }
 
 HttpOta::HttpOta()
-    : _config(""),
+    : _config("", ""),
       _lastCheckMs(0),
       _configured(false),
       _lastResult(HttpOtaResult::NotConfigured) {}
@@ -139,7 +140,7 @@ bool HttpOta::begin(const HttpOtaConfig& config) {
 bool HttpOta::begin(const String& checkUrl, const String& firmwareUrl,
                     const String& currentVersion,
                     uint32_t checkIntervalMs) {
-  HttpOtaConfig config("localhost");
+  HttpOtaConfig config("", "localhost");
   config.checkUrl = checkUrl;
   config.firmwareUrl = firmwareUrl;
   config.currentVersion = currentVersion;

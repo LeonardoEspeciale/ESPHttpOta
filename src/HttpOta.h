@@ -38,10 +38,11 @@ struct HttpOtaConfig {
    * The default check interval is 60 seconds, the request timeout is 15
    * seconds, automatic reboot is enabled, and the HTTP port is 80.
    *
+   * @param clientId Client identifier.
    * @param host OTA server hostname or IP address without a URL scheme.
    * @param port HTTP server port. The default is port 80.
    */
-  HttpOtaConfig(const String& host, uint16_t port = 80);
+  HttpOtaConfig(const String& clientId, const String& host, uint16_t port = 80);
 };
 
 /**
