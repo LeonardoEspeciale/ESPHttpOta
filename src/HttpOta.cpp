@@ -368,8 +368,6 @@ String HttpOta::normalizeSha256(const String& sha256) {
   String normalized = sha256;
   normalized.trim();
   normalized.toLowerCase();
-  Serial.print("Normalized SHA256: ");
-  Serial.println(normalized);
   return normalized;
 }
 
