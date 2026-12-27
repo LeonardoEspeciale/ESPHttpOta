@@ -189,6 +189,14 @@ void HttpOta::setAutoReboot(bool enabled) {
   _config.autoReboot = enabled;
 }
 
+bool HttpOta::updateIsDue() const {
+  if (!_configured) {
+    return false;
+  }
+  return static_cast<uint32_t>(millis() - _lastCheckMs) >=
+         _config.checkIntervalMs;
+}
+
 void HttpOta::loop() {
   if (!_configured) {
     return;
@@ -203,10 +211,12 @@ HttpOtaResult HttpOta::checkNow() {
   _lastCheckMs = millis();
   if (!_configured) {
     setError(HttpOtaResult::NotConfigured, "OTA is not configured");
+    reportUpdate(_config.currentVersion, _lastResult);
     return _lastResult;
   }
   if (WiFi.status() != WL_CONNECTED) {
     setError(HttpOtaResult::CheckFailed, "WiFi is not connected");
+    reportUpdate(_config.currentVersion, _lastResult);
     return _lastResult;
   }
 
@@ -214,17 +224,19 @@ HttpOtaResult HttpOta::checkNow() {
   String expectedSha256;
   HttpOtaResult result = fetchLatestVersion(latestVersion, expectedSha256);
   if (result != HttpOtaResult::NoUpdate) {
+    reportUpdate(_config.currentVersion, result);
     return result;
   }
   if (latestVersion == _config.currentVersion) {
     _lastError = "";
+    reportUpdate(_config.currentVersion, HttpOtaResult::NoUpdate);
     return HttpOtaResult::NoUpdate;
   }
 
   result = downloadAndApply(expectedSha256);
   if (result == HttpOtaResult::UpdateApplied) {
     _config.currentVersion = latestVersion;
-    if (!reportUpdate(latestVersion)) {
+    if (!reportUpdate(latestVersion, result)) {
       _lastError = "Update applied but success report failed";
     } else {
       _lastError = "";
@@ -232,6 +244,8 @@ HttpOtaResult HttpOta::checkNow() {
     if (_config.autoReboot) {
       ESP.restart();
     }
+  } else {
+    reportUpdate(_config.currentVersion, result);
   }
   return result;
 }
@@ -398,7 +412,8 @@ HttpOtaResult HttpOta::downloadAndApply(const String& sha256) {
   return _lastResult;
 }
 
-bool HttpOta::reportUpdate(const String& version) {
+bool HttpOta::reportUpdate(const String& version,
+                           HttpOtaResult result) {
   if (_config.reportUrl.isEmpty()) {
     return true;
   }
@@ -422,8 +437,21 @@ bool HttpOta::reportUpdate(const String& version) {
   http.setTimeout(_config.requestTimeoutMs);
   http.addHeader("Content-Type", "application/json");
 
-  String body = "{\"version\":\"" + jsonEscape(version) +
-                "\",\"clientId\":\"" + jsonEscape(clientId) + "\"}";
+  String resultName;
+  if (result == HttpOtaResult::UpdateApplied) {
+    resultName = "update-applied";
+  } else if (result == HttpOtaResult::NoUpdate) {
+    resultName = "no-update";
+  } else {
+    resultName = "error";
+  }
+
+  String body = "{\"result\":\"" + resultName + "\",\"clientId\":\"" +
+                jsonEscape(clientId) + "\"";
+  if (!version.isEmpty()) {
+    body += ",\"version\":\"" + jsonEscape(version) + "\"";
+  }
+  body += "}";
   const int status = http.POST(body);
   http.end();
   return status == HTTP_CODE_OK || status == HTTP_CODE_CREATED;

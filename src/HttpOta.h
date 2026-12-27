@@ -169,6 +169,11 @@ class HttpOta {
   void setAutoReboot(bool enabled);
 
   /**
+   * @brief Checks whether an automatic update check is due.
+   */
+  bool updateIsDue() const;
+
+  /**
    * @brief Runs scheduled update checks.
    *
    * This method performs a check when the configured interval has elapsed.
@@ -245,13 +250,14 @@ class HttpOta {
   HttpOtaResult downloadAndApply(const String& sha256);
 
   /**
-   * @brief Reports a successful firmware update to the configured server.
+   * @brief Reports a completed OTA check to the configured server.
    *
-   * @param version Firmware version that was applied.
+   * @param version Firmware version associated with the contact result.
+   * @param result OTA check result to report.
    * @return true when reporting is disabled or the server accepted the report;
    *         false when the report request failed.
    */
-  bool reportUpdate(const String& version);
+  bool reportUpdate(const String& version, HttpOtaResult result);
 
   /**
    * @brief Records an OTA result and its human-readable error.
